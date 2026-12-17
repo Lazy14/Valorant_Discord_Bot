@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Optional
 
 import discord
@@ -28,11 +30,23 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+@dataclass(slots=True)
+class MatchCheckResult:
+    """Результат одного циклу перевірки нових матчів тріо."""
+
+    players_count: int = 0
+    checked_matches: int = 0
+    trio_matches_found: int = 0
+    processed_matches: list[ParsedMatch] = field(default_factory=list)
+    error: Optional[str] = None
+
+
 class TrackerCog(commands.Cog):
     """Моніторинг рейтингових ігор тріо та автоматична публікація звітів."""
 
     def __init__(self, bot: ValorantBot) -> None:
         self.bot = bot
+        self._check_lock = asyncio.Lock()
 
     async def cog_load(self) -> None:
         """Запускає фоновий цикл перевірки матчів при завантаженні Cog."""
@@ -140,81 +154,150 @@ class TrackerCog(commands.Cog):
         await interaction.followup.send(embed=embed)
 
     # ------------------------------------------------------------------
-    # Фоновий таск: перевірка нових Competitive-матчів кожні 3 хвилини
+    # Слеш-команда: /check (примусова перевірка матчів)
     # ------------------------------------------------------------------
 
-    @tasks.loop(minutes=3)
+    @app_commands.command(
+        name="check",
+        description="Примусово перевірити останні рейтингові матчі тріо прямо зараз.",
+    )
+    @app_commands.checks.cooldown(1, 30.0)
+    async def check(self, interaction: discord.Interaction) -> None:
+        await interaction.response.defer(thinking=True)
+
+        result = await self._run_match_check()
+
+        if result.error:
+            await interaction.followup.send(f"❌ {result.error}")
+            return
+
+        if result.players_count != 3:
+            await interaction.followup.send(
+                f"🟡 Зареєстровано гравців: **{result.players_count}/3**.\n"
+                "Для перевірки матчів тріо зареєструйте всіх 3 гравців через `/setup_player`."
+            )
+            return
+
+        if result.processed_matches:
+            lines = [
+                f"• **{m.map_name}** (`{m.rounds_won}:{m.rounds_lost}`) — `{m.trio_comp}`"
+                for m in result.processed_matches
+            ]
+            embed = discord.Embed(
+                title=f"✅ Знайдено та оброблено нових матчів тріо: {len(result.processed_matches)}",
+                description=(
+                    "\n".join(lines)
+                    + f"\n\n📨 Пост-матч звіти надіслано в канал <#{self.bot.config.report_channel_id}>."
+                ),
+                color=discord.Color.green(),
+            )
+            await interaction.followup.send(embed=embed)
+            return
+
+        embed = discord.Embed(
+            title="🔍 Перевірку завершено — нових матчів тріо немає",
+            description=(
+                f"Перевірено останніх Competitive-матчів: **{result.checked_matches}**\n"
+                f"Із них зіграно у складі тріо (вже в БД): **{result.trio_matches_found}**"
+            ),
+            color=discord.Color.blurple(),
+        )
+        await interaction.followup.send(embed=embed)
+
+    # ------------------------------------------------------------------
+    # Спільна логіка перевірки та фоновий таск (інтервал: 1 хвилина)
+    # ------------------------------------------------------------------
+
+    async def _run_match_check(self) -> MatchCheckResult:
+        """Виконує перевірку останніх Competitive-матчів тріо із захистом від паралельних запусків."""
+        async with self._check_lock:
+            result = MatchCheckResult()
+            try:
+                players = await self.bot.db.get_players()
+                result.players_count = len(players)
+                if len(players) != 3:
+                    logger.debug(
+                        "Перевірку матчів пропущено: зареєстровано %d/3 гравців.",
+                        len(players),
+                    )
+                    return result
+
+                trio_puuids = {str(p["puuid"]) for p in players}
+                anchor_player = players[0]
+                region = str(anchor_player.get("region") or self.bot.config.region).lower()
+
+                raw_matches = await self.bot.valorant_api.get_recent_competitive_matches(
+                    region=region,
+                    puuid=str(anchor_player["puuid"]),
+                    size=5,
+                )
+                result.checked_matches = len(raw_matches)
+                if not raw_matches:
+                    return result
+
+                # Попередній парсинг і фільтрація: тільки матчі тріо в одній команді
+                candidate_matches: list[ParsedMatch] = []
+                for raw in raw_matches:
+                    parsed = self.bot.valorant_api.parse_trio_match(raw, trio_puuids)
+                    if parsed is not None:
+                        candidate_matches.append(parsed)
+
+                result.trio_matches_found = len(candidate_matches)
+                if not candidate_matches:
+                    return result
+
+                existing_ids = await self.bot.db.get_existing_match_ids(
+                    [m.match_id for m in candidate_matches]
+                )
+                new_matches = [m for m in candidate_matches if m.match_id not in existing_ids]
+                if not new_matches:
+                    return result
+
+                # Сортуємо хронологічно (від найстарішого до найновішого), щоб коректно формувати сесії
+                new_matches.sort(key=lambda m: m.started_at)
+
+                # Підтягуємо історію MMR для кожного з 3 гравців (один раз на цикл)
+                mmr_by_player: dict[str, dict[str, int]] = {}
+                for p in players:
+                    puuid = str(p["puuid"])
+                    p_region = str(p.get("region") or region).lower()
+                    try:
+                        mmr_by_player[puuid] = await self.bot.valorant_api.get_mmr_history(
+                            region=p_region,
+                            puuid=puuid,
+                        )
+                    except ValorantAPIError as exc:
+                        logger.warning("Не вдалося отримати MMR history для %s: %s", puuid, exc)
+                        mmr_by_player[puuid] = {}
+
+                for match in new_matches:
+                    await self._process_and_report_match(match, mmr_by_player)
+                    result.processed_matches.append(match)
+
+                return result
+
+            except RateLimitExceededError:
+                logger.warning("Трекер досяг rate-limit HenrikDev API; наступна спроба через 1 хв.")
+                result.error = "HenrikDev API тимчасово обмежив запити (429). Спробуйте через хвилину."
+                return result
+            except ValorantAPIError as exc:
+                logger.error("Помилка HenrikDev API у трекері: %s", exc)
+                result.error = f"Помилка Valorant API: `{exc.message}`"
+                return result
+            except Exception as exc:
+                logger.exception("Несподівана помилка під час перевірки матчів: %s", exc)
+                result.error = "Сталася внутрішня помилка під час перевірки матчів."
+                return result
+
+    @tasks.loop(minutes=1)
     async def check_new_matches(self) -> None:
         """Періодично перевіряє нові Competitive-матчі тріо та надсилає звіти."""
-        try:
-            players = await self.bot.db.get_players()
-            if len(players) != 3:
-                logger.debug(
-                    "Авто-трекер пропущено: зареєстровано %d/3 гравців.",
-                    len(players),
-                )
-                return
-
-            trio_puuids = {str(p["puuid"]) for p in players}
-            anchor_player = players[0]
-            region = str(anchor_player.get("region") or self.bot.config.region).lower()
-
-            raw_matches = await self.bot.valorant_api.get_recent_competitive_matches(
-                region=region,
-                puuid=str(anchor_player["puuid"]),
-                size=5,
-            )
-            if not raw_matches:
-                return
-
-            # Попередній парсинг і фільтрація: тільки матчі тріо в одній команді
-            candidate_matches: list[ParsedMatch] = []
-            for raw in raw_matches:
-                parsed = self.bot.valorant_api.parse_trio_match(raw, trio_puuids)
-                if parsed is not None:
-                    candidate_matches.append(parsed)
-
-            if not candidate_matches:
-                return
-
-            existing_ids = await self.bot.db.get_existing_match_ids(
-                [m.match_id for m in candidate_matches]
-            )
-            new_matches = [m for m in candidate_matches if m.match_id not in existing_ids]
-            if not new_matches:
-                return
-
-            # Сортуємо хронологічно (від найстарішого до найновішого), щоб коректно формувати сесії
-            new_matches.sort(key=lambda m: m.started_at)
-
-            # Підтягуємо історію MMR для кожного з 3 гравців (один раз на цикл)
-            mmr_by_player: dict[str, dict[str, int]] = {}
-            for p in players:
-                puuid = str(p["puuid"])
-                p_region = str(p.get("region") or region).lower()
-                try:
-                    mmr_by_player[puuid] = await self.bot.valorant_api.get_mmr_history(
-                        region=p_region,
-                        puuid=puuid,
-                    )
-                except ValorantAPIError as exc:
-                    logger.warning("Не вдалося отримати MMR history для %s: %s", puuid, exc)
-                    mmr_by_player[puuid] = {}
-
-            for match in new_matches:
-                await self._process_and_report_match(match, mmr_by_player)
-
-        except RateLimitExceededError:
-            logger.warning("Фоновий трекер досяг rate-limit HenrikDev API; наступна спроба через 3 хв.")
-        except ValorantAPIError as exc:
-            logger.error("Помилка HenrikDev API у фоновому трекері: %s", exc)
-        except Exception as exc:
-            logger.exception("Несподівана помилка у фоновому циклі check_new_matches: %s", exc)
+        await self._run_match_check()
 
     @check_new_matches.before_loop
     async def before_check_new_matches(self) -> None:
         await self.bot.wait_until_ready()
-        logger.info("Фоновий моніторинг матчів тріо запущено (інтервал: 3 хв).")
+        logger.info("Фоновий моніторинг матчів тріо запущено (інтервал: 1 хв).")
 
     # ------------------------------------------------------------------
     # Обробка одного нового матчу та побудова пост-матч Embed
