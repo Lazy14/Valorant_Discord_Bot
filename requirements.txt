@@ -1,0 +1,4 @@
+discord.py>=2.4.0
+aiohttp>=3.10.0
+supabase>=2.22.0
+python-dotenv>=1.0.1
