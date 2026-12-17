@@ -34,6 +34,8 @@ class ValorantBot(commands.Bot):
 
     def __init__(self, config: Config) -> None:
         intents = discord.Intents.default()
+        intents.presences = True
+        intents.members = True
         super().__init__(command_prefix="!", intents=intents)
         self.config = config
         self.db = Database(url=config.supabase_url, key=config.supabase_key)

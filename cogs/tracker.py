@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 import discord
 from discord import app_commands
@@ -29,6 +30,8 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+VALORANT_LAUNCH_COOLDOWN_SECONDS = 30 * 60  # Кулдаун сповіщення про запуск Valorant (30 хв)
+
 
 @dataclass(slots=True)
 class MatchCheckResult:
@@ -47,9 +50,12 @@ class TrackerCog(commands.Cog):
     def __init__(self, bot: ValorantBot) -> None:
         self.bot = bot
         self._check_lock = asyncio.Lock()
+        self._registered_discord_ids: set[int] = set()
+        self._valorant_launch_cooldowns: dict[int, float] = {}
 
     async def cog_load(self) -> None:
-        """Запускає фоновий цикл перевірки матчів при завантаженні Cog."""
+        """Завантажує кеш гравців і запускає фоновий цикл перевірки матчів."""
+        await self._refresh_player_cache()
         if not self.check_new_matches.is_running():
             self.check_new_matches.start()
 
@@ -57,6 +63,60 @@ class TrackerCog(commands.Cog):
         """Зупиняє фоновий цикл при вивантаженні Cog."""
         if self.check_new_matches.is_running():
             self.check_new_matches.cancel()
+
+    def _sync_registered_players_cache(self, players: list[dict[str, Any]]) -> None:
+        """Оновлює кеш discord_id зареєстрованих гравців тріо."""
+        self._registered_discord_ids = {int(p["discord_id"]) for p in players}
+
+    async def _refresh_player_cache(self) -> None:
+        """Підтягує список discord_id із Supabase у локальний кеш."""
+        try:
+            players = await self.bot.db.get_players()
+            self._sync_registered_players_cache(players)
+            logger.info("Оновлено кеш гравців тріо (%d гравців).", len(self._registered_discord_ids))
+        except Exception as exc:
+            logger.warning("Не вдалося завантажити кеш гравців із Supabase: %s", exc)
+
+    # ------------------------------------------------------------------
+    # Сповіщення про запуск Valorant (on_presence_update)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _is_playing_valorant(activities: Sequence[Any]) -> bool:
+        """Перевіряє, чи є серед активностей гра 'VALORANT' (без врахування регістру)."""
+        for activity in activities:
+            if getattr(activity, "type", None) != discord.ActivityType.playing:
+                continue
+            name = getattr(activity, "name", None)
+            if isinstance(name, str) and name.strip().lower() == "valorant":
+                return True
+        return False
+
+    @commands.Cog.listener()
+    async def on_presence_update(
+        self,
+        before: discord.Member,
+        after: discord.Member,
+    ) -> None:
+        """Надсилає сповіщення в канал звітів, коли гравець тріо запускає Valorant."""
+        if after.bot:
+            return
+        if after.id not in self._registered_discord_ids:
+            return
+        if self._is_playing_valorant(before.activities) or not self._is_playing_valorant(after.activities):
+            return
+
+        now = time.monotonic()
+        last_notified = self._valorant_launch_cooldowns.get(after.id)
+        if last_notified is not None and (now - last_notified) < VALORANT_LAUNCH_COOLDOWN_SECONDS:
+            return
+
+        self._valorant_launch_cooldowns[after.id] = now
+
+        channel = await self._get_report_channel()
+        if channel is not None:
+            await channel.send(f"🟢 {after.mention} зайшов у **Valorant**!")
+            logger.info("Надіслано сповіщення про запуск Valorant для гравця %s (%d).", after, after.id)
 
     # ------------------------------------------------------------------
     # Слеш-команда: /setup_player
@@ -120,6 +180,7 @@ class TrackerCog(commands.Cog):
                 region=region,
             )
             players = await self.bot.db.get_players()
+            self._sync_registered_players_cache(players)
         except Exception as exc:
             logger.exception("Помилка збереження гравця у Supabase: %s", exc)
             await interaction.followup.send(
@@ -214,6 +275,7 @@ class TrackerCog(commands.Cog):
             result = MatchCheckResult()
             try:
                 players = await self.bot.db.get_players()
+                self._sync_registered_players_cache(players)
                 result.players_count = len(players)
                 if len(players) != 3:
                     logger.debug(
@@ -450,8 +512,8 @@ class TrackerCog(commands.Cog):
         embed.set_footer(text=f"Match ID: {match.match_id}")
         return embed
 
-    async def _send_report(self, embed: discord.Embed) -> None:
-        """Надсилає пост-матч Embed у канал REPORT_CHANNEL_ID."""
+    async def _get_report_channel(self) -> Optional[discord.TextChannel | discord.Thread]:
+        """Повертає текстовий канал або гілку для звітів REPORT_CHANNEL_ID."""
         channel_id = self.bot.config.report_channel_id
         channel = self.bot.get_channel(channel_id)
         if channel is None:
@@ -459,12 +521,19 @@ class TrackerCog(commands.Cog):
                 channel = await self.bot.fetch_channel(channel_id)
             except discord.DiscordException as exc:
                 logger.error("Не вдалося знайти канал звітів %d: %s", channel_id, exc)
-                return
+                return None
 
         if isinstance(channel, (discord.TextChannel, discord.Thread)):
+            return channel
+
+        logger.error("Канал %d не підтримує надсилання текстових повідомлень.", channel_id)
+        return None
+
+    async def _send_report(self, embed: discord.Embed) -> None:
+        """Надсилає пост-матч Embed у канал REPORT_CHANNEL_ID."""
+        channel = await self._get_report_channel()
+        if channel is not None:
             await channel.send(embed=embed)
-        else:
-            logger.error("Канал %d не підтримує надсилання текстових повідомлень.", channel_id)
 
 
 async def setup(bot: ValorantBot) -> None:
